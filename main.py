@@ -1,6 +1,7 @@
 import importlib
 import json
 import html
+import os
 import sqlite3
 import subprocess
 import sys
@@ -39,9 +40,11 @@ from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 TG_TOKEN = "6215377129:AAFajtaDOQ6gK0jjnvGkbURlwXQYJ4wcPKw"
 ADMIN_ID = 1732486649
 TIMEOUT  = 25
+TOFAS_CACHE_FILE = ".tofas_cache"
 
 bot = telebot.TeleBot(TG_TOKEN, parse_mode="HTML")
 db_lock = threading.Lock()
+cache_lock = threading.Lock()
 active_tasks = set()
 user_sessions = {}  # تخزين مؤقت في الذاكرة أثناء خطوات الإدخال فقط
 
@@ -129,6 +132,186 @@ def get_all_users():
         ).fetchall()
         conn.close()
         return rows
+
+
+# ════════════════════════════════════════════════════════════════
+#  منطق منصة TOFAS
+# ════════════════════════════════════════════════════════════════
+def load_tofas_cache() -> dict:
+    with cache_lock:
+        if os.path.exists(TOFAS_CACHE_FILE):
+            try:
+                with open(TOFAS_CACHE_FILE, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except (json.JSONDecodeError, OSError):
+                pass
+        return {}
+
+
+def save_tofas_cache(data: dict):
+    with cache_lock:
+        try:
+            with open(TOFAS_CACHE_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+
+class TofasClient:
+    BASE = "https://egy.learning.programming-sc.com"
+    MODE = "practice"
+    TESTS = [f"t-js-l1-ar-{i}" for i in range(1, 6)] + [f"t-js-l1-en-{i}" for i in range(1, 6)]
+
+    def __init__(self):
+        self.session = requests.Session()
+        self.session.headers.update({
+            "accept": "application/json, text/plain, */*",
+            "content-type": "application/json",
+            "origin": self.BASE,
+            "user-agent": "Mozilla/5.0 (Linux; Android 14; Infinix X6531B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36",
+        })
+
+    def login(self, username: str, password: str):
+        self.session.headers["referer"] = f"{self.BASE}/login"
+        try:
+            r = self.session.post(
+                f"{self.BASE}/api/auth/login",
+                json={"username": username, "password": password},
+                timeout=TIMEOUT,
+            )
+        except requests.RequestException as e:
+            raise RuntimeError(f"خطأ في الاتصال بمنصة TOFAS: {e}")
+
+        if r.status_code == 403:
+            raise RuntimeError("تم حظر الاتصال (403) — تأكد من إغلاق الـ VPN على السيرفر/الهاتف.")
+        if r.status_code != 200:
+            raise RuntimeError(f"فشل تسجيل الدخول في TOFAS (HTTP {r.status_code}) — تأكد من البيانات.")
+
+        body = safe_json(r) or {}
+        token = self.session.cookies.get("auth_token") or body.get("token")
+        if not token:
+            raise RuntimeError("لم يتم العثور على رمز الجلسة في TOFAS.")
+
+        self.session.headers["cookie"] = f"auth_token={token}"
+
+    def _end_existing_attempt(self, attempt_id: str) -> bool:
+        for endpoint in (f"/api/attempts/{attempt_id}/cancel", f"/api/attempts/{attempt_id}/submit"):
+            try:
+                if self.session.post(f"{self.BASE}{endpoint}", timeout=TIMEOUT).status_code == 200:
+                    return True
+            except requests.RequestException:
+                pass
+        return False
+
+    def _start_attempt(self, test_id: str):
+        try:
+            r = self.session.get(f"{self.BASE}/api/attempts/current?test_id={test_id}&mode={self.MODE}", timeout=TIMEOUT)
+            data = safe_json(r)
+            if r.status_code == 200 and isinstance(data, dict) and data.get("id"):
+                self._end_existing_attempt(data["id"])
+        except requests.RequestException:
+            pass
+
+        self.session.headers["referer"] = f"{self.BASE}/practice/{test_id}?mode={self.MODE}&questionIndex=0"
+        try:
+            r = self.session.post(
+                f"{self.BASE}/api/attempts/start",
+                json={"test_id": test_id, "mode": self.MODE},
+                timeout=TIMEOUT,
+            )
+            if r.status_code == 200:
+                data = safe_json(r) or {}
+                return data.get("id") or data.get("attempt_id") or (data.get("data") or {}).get("id")
+        except requests.RequestException:
+            pass
+        return None
+
+    def _get_questions(self, test_id: str) -> list:
+        try:
+            r = self.session.get(f"{self.BASE}/api/tests/{test_id}/questions", timeout=TIMEOUT)
+            if r.status_code == 200:
+                data = safe_json(r)
+                if isinstance(data, list):
+                    return data
+                if isinstance(data, dict):
+                    return data.get("questions") or data.get("data") or []
+        except requests.RequestException:
+            pass
+        return []
+
+    def _submit_answer(self, attempt_id: str, question_id: str, answer_id: str):
+        try:
+            return self.session.post(
+                f"{self.BASE}/api/attempts/{attempt_id}/answers",
+                json={"question_id": question_id, "selected_answer_id": answer_id},
+                timeout=TIMEOUT,
+            )
+        except requests.RequestException:
+            return None
+
+    def run_all(self, progress_cb):
+        answer_bank = load_tofas_cache()
+        total_tests = len(self.TESTS)
+        completed = 0
+
+        for idx, test_id in enumerate(self.TESTS, 1):
+            progress_cb(
+                f"💻 <b>منصة TOFAS</b>\n"
+                f"• الاختبار الحالي: <code>{test_id}</code> ({idx} من {total_tests})\n"
+                f"• الحالة: جاري فتح المحاولة وفحص الأسئلة..."
+            )
+
+            attempt_1 = self._start_attempt(test_id)
+            if not attempt_1:
+                continue
+
+            questions = self._get_questions(test_id)
+            if not questions:
+                continue
+
+            new_found = False
+            for q in questions:
+                qid = q.get("id") or q.get("question_id")
+                if qid in answer_bank:
+                    continue
+                options = q.get("options") or q.get("answers") or []
+                if not options:
+                    continue
+
+                res = self._submit_answer(attempt_1, qid, options[0].get("id"))
+                if res is not None and res.status_code == 200:
+                    res_data = safe_json(res) or {}
+                    if res_data.get("is_correct"):
+                        answer_bank[qid] = options[0]["id"]
+                        new_found = True
+                    elif res_data.get("correct_answer_id"):
+                        answer_bank[qid] = res_data["correct_answer_id"]
+                        new_found = True
+                time.sleep(0.15)
+
+            if new_found:
+                save_tofas_cache(answer_bank)
+
+            progress_cb(
+                f"💻 <b>منصة TOFAS</b>\n"
+                f"• الاختبار الحالي: <code>{test_id}</code> ({idx} من {total_tests})\n"
+                f"• الحالة: جاري إرسال الإجابات الصحيحة النهائية..."
+            )
+
+            attempt_2 = self._start_attempt(test_id)
+            if attempt_2:
+                questions_2 = self._get_questions(test_id)
+                for q in questions_2:
+                    qid = q.get("id") or q.get("question_id")
+                    if qid in answer_bank:
+                        self._submit_answer(attempt_2, qid, answer_bank[qid])
+                    time.sleep(0.15)
+                completed += 1
+
+            time.sleep(0.3)
+
+        if completed == 0:
+            raise RuntimeError("تعذر إتمام أي اختبار في TOFAS، تحقق من حالة الحساب.")
 
 
 # ════════════════════════════════════════════════════════════════
@@ -592,7 +775,27 @@ class SPXClient:
 # ════════════════════════════════════════════════════════════════
 #  تشغيل المهمة في الخلفية لكل طالب
 # ════════════════════════════════════════════════════════════════
-def execute_solver_task(uid: int, choice: str):
+def finalize_user_completion(uid: int, student_id: str, platform_label: str):
+    if uid != ADMIN_ID:
+        set_user_status(uid, "locked", increment_used=True)
+        bot.send_message(
+            uid,
+            "🔒 <b>تم قفل البوت لحسابك بعد إتمام العملية بنجاح.</b>\n"
+            "لإعادة التفعيل مرة أخرى تواصل مع الأدمن.",
+        )
+        try:
+            bot.send_message(
+                ADMIN_ID,
+                f"✅ <b>أتمّ مستخدم عملية حل كاملة ({platform_label}) وتم قفله:</b>\n"
+                f"الآيدي: <code>{uid}</code> | الحساب: <code>{html.escape(student_id)}</code>",
+            )
+        except Exception:
+            pass
+    else:
+        bot.send_message(uid, f"✅ تمت العملية بنجاح على <b>{platform_label}</b> (حساب الأدمن مفتوح دائماً).")
+
+
+def execute_qureo_task(uid: int, choice: str):
     session_data = user_sessions.get(uid)
     if not session_data:
         bot.send_message(uid, "⚠️ انتهت الجلسة، أرسل /solve للبدء من جديد.")
@@ -633,31 +836,43 @@ def execute_solver_task(uid: int, choice: str):
             if spx.subjects:
                 spx.run_all(update_progress)
 
-        # نجاح العملية بالكامل -> قفل الحساب تلقائياً
         update_progress("🎉 <b>تم الانتهاء من حل جميع الدروس والاختبارات بنجاح!</b>")
-
-        if uid != ADMIN_ID:
-            set_user_status(uid, "locked", increment_used=True)
-            bot.send_message(
-                uid,
-                "🔒 <b>تم قفل البوت لحسابك بعد إتمام العملية بنجاح.</b>\n"
-                "لإعادة التفعيل مرة أخرى تواصل مع الأدمن.",
-            )
-            try:
-                bot.send_message(
-                    ADMIN_ID,
-                    f"✅ <b>أتمّ مستخدم عملية حل كاملة وتم قفله:</b>\n"
-                    f"الآيدي: <code>{uid}</code> | كود الطالب: <code>{html.escape(student_id)}</code>",
-                )
-            except Exception:
-                pass
-        else:
-            bot.send_message(uid, "✅ تمت العملية بنجاح (حساب الأدمن مفتوح دائماً).")
+        finalize_user_completion(uid, student_id, "Qureo / SPX")
 
     except Exception as e:
         bot.send_message(
             uid,
             f"❌ <b>حدث خطأ أثناء الحل:</b> <code>{html.escape(str(e))}</code>\n"
+            "💡 فرصتك ما زالت مفتوحة، يمكنك المحاولة مجدداً عبر /solve",
+        )
+    finally:
+        user_sessions.pop(uid, None)
+        active_tasks.discard(uid)
+
+
+def execute_tofas_task(uid: int, tofas: TofasClient, username: str):
+    status_msg = bot.send_message(uid, "🚀 <b>بدأ حل اختبارات TOFAS...</b> يُرجى الانتظار وعدم إغلاق المحادثة.")
+    last_text = ""
+
+    def update_progress(text: str):
+        nonlocal last_text
+        if text == last_text:
+            return
+        last_text = text
+        try:
+            bot.edit_message_text(text, uid, status_msg.message_id)
+        except Exception:
+            pass
+
+    try:
+        tofas.run_all(update_progress)
+        update_progress("🎉 <b>تم الانتهاء من حل جميع نماذج TOFAS بنجاح!</b>")
+        finalize_user_completion(uid, username, "TOFAS")
+
+    except Exception as e:
+        bot.send_message(
+            uid,
+            f"❌ <b>حدث خطأ أثناء حل TOFAS:</b> <code>{html.escape(str(e))}</code>\n"
             "💡 فرصتك ما زالت مفتوحة، يمكنك المحاولة مجدداً عبر /solve",
         )
     finally:
@@ -689,7 +904,7 @@ def cmd_start(message):
         bot.send_message(
             uid,
             "✅ <b>حسابك مُفعّل لعملية حل واحدة!</b>\n"
-            "أرسل أمر /solve الآن لإدخال بيانات الطالب.",
+            "أرسل أمر /solve الآن لاختيار المنصة وإدخال البيانات.",
         )
     elif status == "locked":
         bot.send_message(
@@ -733,11 +948,45 @@ def cmd_solve(message):
         bot.send_message(uid, "⏳ لديك عملية حل جارية بالفعل، انتظر انتهاءها.")
         return
 
-    msg = bot.send_message(uid, "🆔 أرسل الآن <b>كود الطالب (Student ID)</b>\n(أو أرسل /cancel للإلغاء):")
-    bot.register_next_step_handler(msg, step_student_id)
+    kb = InlineKeyboardMarkup()
+    kb.add(InlineKeyboardButton("🎓 منصة Qureo + الثقافة المالية (SPX)", callback_data="plat_qureo"))
+    kb.add(InlineKeyboardButton("💻 منصة TOFAS (JavaScript)", callback_data="plat_tofas"))
+
+    bot.send_message(
+        uid,
+        "🎯 <b>اختر المنصة التي تريد حلها الآن:</b>",
+        reply_markup=kb,
+    )
 
 
-def step_student_id(message):
+@bot.callback_query_handler(func=lambda call: call.data.startswith("plat_"))
+def handle_platform_choice(call):
+    uid = call.from_user.id
+    if get_user_status(uid) != "active":
+        bot.answer_callback_query(call.id, "⛔ الحساب غير مفعل.", show_alert=True)
+        return
+    if uid in active_tasks:
+        bot.answer_callback_query(call.id, "⏳ هناك عملية قيد التنفيذ بالفعل.", show_alert=True)
+        return
+
+    platform = call.data.split("_")[1]  # 'qureo' or 'tofas'
+    bot.answer_callback_query(call.id)
+    try:
+        bot.edit_message_reply_markup(uid, call.message.message_id, reply_markup=None)
+    except Exception:
+        pass
+
+    label = "Qureo / SPX" if platform == "qureo" else "TOFAS"
+    msg = bot.send_message(
+        uid,
+        f"📌 المنصة المختارة: <b>{label}</b>\n"
+        "🆔 أرسل الآن <b>اسم المستخدم / كود الطالب (ID)</b>\n"
+        "(أو أرسل /cancel للإلغاء):",
+    )
+    bot.register_next_step_handler(msg, step_student_id, platform)
+
+
+def step_student_id(message, platform: str):
     uid = message.from_user.id
     if get_user_status(uid) != "active":
         return
@@ -750,10 +999,10 @@ def step_student_id(message):
         return
 
     msg = bot.send_message(uid, "🔑 أرسل الآن <b>كلمة المرور (Password)</b>\n(سيتم حذف رسالتك فوراً بعد استلامها):")
-    bot.register_next_step_handler(msg, step_password, student_id)
+    bot.register_next_step_handler(msg, step_password, platform, student_id)
 
 
-def step_password(message, student_id: str):
+def step_password(message, platform: str, student_id: str):
     uid = message.from_user.id
     password = (message.text or "").strip()
 
@@ -768,10 +1017,19 @@ def step_password(message, student_id: str):
     if not password or get_user_status(uid) != "active":
         return
 
-    wait_msg = bot.send_message(uid, "⏳ <b>جارٍ تسجيل الدخول والتحقق من بيانات الطالب...</b>")
+    wait_msg = bot.send_message(uid, "⏳ <b>جارٍ تسجيل الدخول والتحقق من البيانات...</b>")
 
     def verify_login():
         try:
+            if platform == "tofas":
+                tofas = TofasClient()
+                tofas.login(student_id, password)
+                bot.edit_message_text("✅ <b>تم تسجيل الدخول بنجاح في TOFAS</b>", uid, wait_msg.message_id)
+                active_tasks.add(uid)
+                execute_tofas_task(uid, tofas, student_id)
+                return
+
+            # مسار Qureo
             qureo = QureoClient()
             qureo.login(student_id, password)
             grade_two = qureo.is_grade_two()
@@ -784,7 +1042,7 @@ def step_password(message, student_id: str):
             if not grade_two:
                 bot.edit_message_text("✅ <b>تم الدخول (الصف الأول - Grade 1)</b>", uid, wait_msg.message_id)
                 active_tasks.add(uid)
-                execute_solver_task(uid, "1")
+                execute_qureo_task(uid, "1")
             else:
                 kb = InlineKeyboardMarkup()
                 kb.row(
@@ -834,7 +1092,7 @@ def handle_subject_choice(call):
         pass
 
     active_tasks.add(uid)
-    threading.Thread(target=execute_solver_task, args=(uid, choice), daemon=True).start()
+    threading.Thread(target=execute_qureo_task, args=(uid, choice), daemon=True).start()
 
 
 # ════════════════════════════════════════════════════════════════
@@ -978,7 +1236,7 @@ if __name__ == "__main__":
     telebot.apihelper.CONNECT_TIMEOUT = 30
     telebot.apihelper.READ_TIMEOUT = 60
 
-    print("🤖 بوت Qureo يعمل الآن بنظام الموافقة ولوحة تحكم الأدمن...")
+    print("🤖 البوت يعمل الآن (Qureo + SPX + TOFAS) بنظام الموافقة ولوحة تحكم الأدمن...")
     while True:
         try:
             bot.infinity_polling(timeout=40, long_polling_timeout=30)
